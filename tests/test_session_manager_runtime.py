@@ -548,3 +548,40 @@ def test_microphone_waits_for_speaker_playback_and_echo_tail(monkeypatch: Any) -
         manager._client.send_microphone_audio.assert_awaited_once_with(b"12.3")
 
     asyncio.run(_run())
+
+
+def test_takeover_monitor_uses_shared_camera_client_and_ignores_own_talk() -> None:
+    from unittest.mock import AsyncMock
+
+    from custom_components.ha_doorbell_jeeves.reolink_audio import ReolinkTalkMonitor
+
+    async def _run() -> None:
+        audio = SimpleNamespace(_talk_held=False, _talk_channel=2)
+        first_poll = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def report_active(*args, **kwargs):
+            if not first_poll.is_set():
+                audio._talk_held = True  # Jeeves acquired talk during the request.
+                first_poll.set()
+            return [{"code": 0, "value": {"state": 1}}]
+
+        async def on_takeover():
+            await monitor.stop()  # Session teardown runs inside the monitor callback.
+            stopped.set()
+
+        api = SimpleNamespace(send=AsyncMock(side_effect=report_active))
+        monitor = ReolinkTalkMonitor(api, audio, on_takeover, poll_interval=0.001)
+        await monitor.start()
+        await asyncio.wait_for(first_poll.wait(), 1)
+        await asyncio.sleep(0.005)
+        api.send.assert_awaited_once_with(
+            [{"cmd": "GetTalkState", "action": 0, "param": {"channel": 2}}],
+            expected_response_type="json",
+        )
+        assert not stopped.is_set()
+        audio._talk_held = False
+        await asyncio.wait_for(stopped.wait(), 1)
+        assert not monitor.is_active
+
+    asyncio.run(_run())

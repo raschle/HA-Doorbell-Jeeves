@@ -4812,174 +4812,61 @@ async def auto_configure_reolink(
 
 
 class ReolinkTalkMonitor:
-    """Monitors the Reolink camera's talk (backchannel) state via HTTP API.
-
-    Reolink cameras expose a `GetTalkState` endpoint that indicates whether
-    someone is currently using 2-way audio (e.g., from the Reolink app).
-    
-    When detected, this fires a callback so the AI session can be paused/stopped
-    to let the human take over the conversation.
-    
-    Also monitors audio energy levels from the go2rtc stream to detect when
-    someone starts speaking through the doorbell app (backup method).
-    """
-
-    # How often to poll the camera's talk state (seconds)
-    POLL_INTERVAL = 2.0
+    """Detect an external talk session using the HA Reolink integration's camera client."""
 
     def __init__(
         self,
-        hass: HomeAssistant,
-        host: str,
-        username: str,
-        password: str,
-        on_human_takeover: Any,  # Callable[[], Awaitable[None]]
+        api: Any,
+        audio_handler: ReolinkAudioHandler,
+        on_human_takeover: Any,
         poll_interval: float = 2.0,
     ) -> None:
-        self._hass = hass
-        self._host = host
-        self._username = username
-        self._password = password
+        self._api = api
+        self._audio_handler = audio_handler
         self._on_human_takeover = on_human_takeover
         self._poll_interval = poll_interval
         self._poll_task: asyncio.Task[None] | None = None
-        self._session: aiohttp.ClientSession | None = None
-        self._owns_session: bool = False  # Whether we created the session (vs HA shared)
-        self._token: str | None = None
-        self._active = False
-        self._talk_was_active = False
 
     @property
     def is_active(self) -> bool:
-        return self._active
+        return self._poll_task is not None and not self._poll_task.done()
 
     async def start(self) -> None:
-        """Start polling the camera for talk state changes."""
-        if self._active:
-            return
-        self._active = True
-        # Use HA's shared aiohttp session to avoid consuming an extra TCP connection
-        # slot on the camera. The shared session uses keep-alive efficiently.
-        try:
-            from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
-            self._session = async_get_clientsession(self._hass)
-            self._owns_session = False
-        except Exception:
-            # Fallback: create our own session (shouldn't happen in normal HA)
-            self._session = aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(limit=1, limit_per_host=1)
-            )
-            self._owns_session = True
-        self._poll_task = asyncio.create_task(self._poll_loop())
-        _LOGGER.info("Reolink talk monitor started (host=%s)", self._host)
+        if not self.is_active:
+            self._poll_task = asyncio.create_task(self._poll_loop())
 
     async def stop(self) -> None:
-        """Stop the monitor and release the camera HTTP session."""
-        self._active = False
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except asyncio.CancelledError:
-                pass
+        task = self._poll_task
         self._poll_task = None
-        # Logout from camera to free the HTTP session slot
-        if self._session and self._token:
-            try:
-                url = f"http://{self._host}/api.cgi?cmd=Logout&token={self._token}"
-                payload = [{"cmd": "Logout", "action": 0}]
-                async with self._session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    _LOGGER.debug("Reolink talk monitor logout: status=%s", resp.status)
-            except Exception:
-                _LOGGER.debug("Reolink talk monitor logout failed", exc_info=True)
-        # Only close session if we created it (don't close HA's shared session)
-        if self._session and self._owns_session:
-            await self._session.close()
-        self._session = None
-        self._token = None
-        _LOGGER.info("Reolink talk monitor stopped")
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _poll_loop(self) -> None:
-        """Periodically check talk state."""
-        # Initial login
-        await self._login()
-
-        while self._active:
-            try:
-                talk_active = await self._check_talk_state()
-                if talk_active and not self._talk_was_active:
-                    # Transition: talk just became active (human took over)
-                    _LOGGER.info("Human takeover detected via Reolink talk state")
-                    self._talk_was_active = True
-                    await self._on_human_takeover()
-                elif not talk_active:
-                    self._talk_was_active = False
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                _LOGGER.debug("Talk state poll error", exc_info=True)
-            await asyncio.sleep(self._poll_interval)
-
-    async def _login(self) -> bool:
-        """Authenticate with the Reolink camera to get a session token."""
-        if not self._session:
-            return False
-        try:
-            url = f"http://{self._host}/api.cgi?cmd=Login"
-            payload = [{
-                "cmd": "Login",
-                "action": 0,
-                "param": {
-                    "User": {
-                        "userName": self._username,
-                        "password": self._password,
-                    }
-                },
-            }]
-            async with self._session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data and data[0].get("code") == 0:
-                        self._token = data[0]["value"]["Token"]["name"]
-                        _LOGGER.debug("Reolink API login successful")
-                        return True
-            _LOGGER.warning("Reolink API login failed")
-            return False
-        except Exception:
-            _LOGGER.debug("Reolink API login error", exc_info=True)
-            return False
-
-    async def _check_talk_state(self) -> bool:
-        """Query the camera's talk/backchannel state.
-        
-        Returns True if someone is actively using 2-way audio (e.g., from the app).
-        """
-        if not self._session or not self._token:
-            # Try re-login if token is missing
-            if not await self._login():
-                return False
-
-        try:
-            url = f"http://{self._host}/api.cgi?cmd=GetTalkState&token={self._token}"
-            payload = [{
-                "cmd": "GetTalkState",
-                "action": 0,
-                "param": {"channel": 0},
-            }]
-            async with self._session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data and data[0].get("code") == 0:
-                        state = data[0].get("value", {}).get("state", 0)
-                        return state == 1
-                    elif data and data[0].get("code") == -6:
-                        # Token expired — re-login
-                        self._token = None
-                        return False
-            return False
-        except Exception:
-            _LOGGER.debug("GetTalkState request failed", exc_info=True)
-            return False
+        delay = self._poll_interval
+        while True:
+            # GetTalkState can report our own Baichuan stream as active.
+            if not self._audio_handler._talk_held:
+                try:
+                    state = await self._api.send(
+                        [{"cmd": "GetTalkState", "action": 0,
+                          "param": {"channel": self._audio_handler._talk_channel}}],
+                        expected_response_type="json",
+                    )
+                    if not state or state[0].get("code") != 0:
+                        raise ValueError("Camera rejected GetTalkState")
+                    external_talk = state[0]["value"]["state"] == 1
+                except Exception as err:
+                    if delay == self._poll_interval:
+                        _LOGGER.warning("Reolink talk state unavailable (%s), backing off", type(err).__name__)
+                    delay = min(delay * 2, max(60, self._poll_interval))
+                else:
+                    delay = self._poll_interval
+                    if external_talk and not self._audio_handler._talk_held:
+                        _LOGGER.info("Human takeover detected via Reolink talk state")
+                        await self._on_human_takeover()
+                        return
+            await asyncio.sleep(delay)
 
 
 class AudioInterruptDetector:

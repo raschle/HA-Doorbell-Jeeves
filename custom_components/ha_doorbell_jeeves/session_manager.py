@@ -853,7 +853,6 @@ class JeevesSessionManager:
         from .reolink_audio import (  # noqa: PLC0415
             AudioInterruptDetector,
             ReolinkTalkMonitor,
-            get_reolink_config,
         )
         from .const import (  # noqa: PLC0415
             DEFAULT_TAKEOVER_ENERGY_THRESHOLD,
@@ -865,22 +864,20 @@ class JeevesSessionManager:
         if use_reolink_api:
             reolink_entry_id = config.get(CONF_REOLINK_ENTRY_ID, "")
             if reolink_entry_id:
-                reolink_config = get_reolink_config(self.hass, reolink_entry_id)
-                if reolink_config and reolink_config.get("host"):
-                    poll_interval = config.get(
-                        CONF_TAKEOVER_POLL_INTERVAL,
-                        DEFAULT_TAKEOVER_POLL_INTERVAL,
-                    )
+                entry = self.hass.config_entries.async_get_entry(reolink_entry_id)
+                host = getattr(getattr(entry, "runtime_data", None), "host", None)
+                api = getattr(host, "api", None)
+                if api is None:
+                    _LOGGER.warning("Reolink talk monitoring unavailable: camera integration is not loaded")
+                elif self._audio_handler:
+                    poll_interval = config.get(CONF_TAKEOVER_POLL_INTERVAL, DEFAULT_TAKEOVER_POLL_INTERVAL)
                     self._talk_monitor = ReolinkTalkMonitor(
-                        hass=self.hass,
-                        host=reolink_config["host"],
-                        username=reolink_config["username"],
-                        password=reolink_config["password"],
+                        api=api,
+                        audio_handler=self._audio_handler,
                         on_human_takeover=self._handle_human_takeover,
                         poll_interval=poll_interval,
                     )
                     await self._talk_monitor.start()
-                    _LOGGER.info("Reolink talk monitor active (poll=%.1fs)", poll_interval)
 
         # Method 2: Audio energy detection
         use_audio_energy = config.get(CONF_TAKEOVER_AUDIO_ENERGY, False)
