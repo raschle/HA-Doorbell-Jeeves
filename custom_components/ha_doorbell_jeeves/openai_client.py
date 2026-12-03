@@ -33,6 +33,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         on_tool_call: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
         on_session_end: Callable[[], None],
         on_transcript: Callable[[str, str], None],
+        on_turn_complete: Callable[[int], None] | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -46,6 +47,9 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         self._on_session_end = on_session_end
         self._on_transcript = on_transcript
 
+        self._on_turn_complete = on_turn_complete
+        self._turns_completed = 0
+        self._sdk: openai.AsyncOpenAI | None = None
         self._connection: Any = None
         self._ws: Any = None
         self._receive_task: asyncio.Task[None] | None = None
@@ -64,18 +68,22 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         recent = self._conversation_turns[-5:]
         return " | ".join(f"[{t['role']}]: {t['text'][:100]}" for t in recent)
 
-    async def connect(self) -> None:
+    async def connect(self, greeting_text: str = "") -> None:
         client_kwargs: dict[str, Any] = {"api_key": self._api_key}
         if self._base_url:
             client_kwargs["base_url"] = self._base_url
 
-        client = openai.AsyncOpenAI(**client_kwargs)
-        self._connection = await client.beta.realtime.connect(model=self._model)
+        self._sdk = openai.AsyncOpenAI(**client_kwargs)
+        self._connection = self._sdk.realtime.connect(model=self._model)
         self._ws = await self._connection.__aenter__()
         self._connected = True
 
         await self._configure_session()
-        await self._inject_reference_images()
+        self._turns_completed = 0
+        if greeting_text:
+            await self._send_text_turn(greeting_text, greeting=True)
+        else:
+            await self.inject_pending_reference_images()
         self._receive_task = asyncio.create_task(self._receive_loop())
         _LOGGER.info("OpenAI Realtime connected (model=%s, voice=%s)", self._model, self._voice)
 
@@ -93,6 +101,10 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
             except Exception:
                 pass
             self._connection = None
+        self._ws = None
+        if self._sdk:
+            await self._sdk.close()
+            self._sdk = None
         self._conversation_turns.clear()
         _LOGGER.info("OpenAI Realtime disconnected")
 
@@ -113,7 +125,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
                 item={
                     "type": "message",
                     "role": "user",
-                    "content": [{"type": "input_image", "image": image_base64}],
+                    "content": [{"type": "input_image", "image_url": f"data:{mime_type};base64,{image_base64}"}],
                 }
             )
         except Exception:
@@ -132,7 +144,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         try:
             content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
             if image_base64:
-                content.append({"type": "input_image", "image": image_base64})
+                content.append({"type": "input_image", "image_url": f"data:{mime_type};base64,{image_base64}"})
             await self._ws.conversation.item.create(
                 item={
                     "type": "message",
@@ -145,28 +157,46 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
 
     async def _configure_session(self) -> None:
         session_config: dict[str, Any] = {
-            "modalities": ["text", "audio"],
+            "type": "realtime",
             "instructions": self._system_prompt,
-            "voice": self._voice,
-            "input_audio_format": "pcm16",
-            "output_audio_format": "pcm16",
-            "input_audio_transcription": {"model": "whisper-1"},
-            "turn_detection": {
-                "type": "server_vad",
-                "threshold": 0.5,
-                "prefix_padding_ms": 300,
-                "silence_duration_ms": 500,
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "transcription": {"model": "whisper-1"},
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.5,
+                        "prefix_padding_ms": 300,
+                        "silence_duration_ms": 500,
+                    },
+                },
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": self._voice},
             },
         }
         if self._tools:
             session_config["tools"] = self._tools
             session_config["tool_choice"] = "auto"
-        try:
-            await self._ws.session.update(session=session_config)
-        except Exception:
-            _LOGGER.exception("Failed to configure OpenAI session")
+        await self._ws.session.update(session=session_config)
 
-    async def _inject_reference_images(self) -> None:
+    async def _send_text_turn(self, text: str, *, greeting: bool = False) -> None:
+        await self._ws.conversation.item.create(item={
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        })
+        if greeting:
+            await self._ws.response.create(response={"tool_choice": "none"})
+        else:
+            await self._ws.response.create()
+
+    async def enable_deferred_tools_after_greeting(self, notify_instruction: str = "") -> bool:
+        """Tools are already configured and available after the greeting response."""
+        if self._connected and notify_instruction:
+            await self._send_text_turn(notify_instruction)
+        return self._connected
+
+    async def inject_pending_reference_images(self) -> None:
         if not self._reference_images:
             return
         for ref in self._reference_images:
@@ -177,7 +207,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
                         "role": "user",
                         "content": [
                             {"type": "input_text", "text": f"Reference photo: {ref['caption']}"},
-                            {"type": "input_image", "image": ref["image_base64"]},
+                            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{ref['image_base64']}"},
                         ],
                     }
                 )
@@ -200,7 +230,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
     async def _process_event(self, event: Any) -> None:
         event_type = getattr(event, "type", "")
 
-        if event_type == "response.audio.delta":
+        if event_type in ("response.output_audio.delta", "response.audio.delta"):
             audio_bytes = base64.b64decode(event.delta)
             self._on_audio_output(audio_bytes)
         elif event_type == "conversation.item.input_audio_transcription.completed":
@@ -208,11 +238,23 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
             if text:
                 self._conversation_turns.append({"role": "user", "text": text})
                 self._on_transcript("user", text)
-        elif event_type == "response.audio_transcript.delta":
+        elif event_type in ("response.output_audio_transcript.delta", "response.audio_transcript.delta"):
             text = getattr(event, "delta", "")
             if text:
                 self._conversation_turns.append({"role": "assistant", "text": text})
                 self._on_transcript("assistant", text)
+        elif event_type == "response.done":
+            if event.response.status != "completed":
+                _LOGGER.warning("OpenAI response %s: %s", event.response.status, event.response.status_details)
+                if not self._turns_completed:
+                    self._connected = False
+                    self._on_session_end()
+                return
+            self._turns_completed += 1
+            if self._on_turn_complete:
+                self._on_turn_complete(self._turns_completed)
+        elif event_type == "error":
+            _LOGGER.error("OpenAI Realtime error: %s", event.error)
         elif event_type == "response.function_call_arguments.done":
             await self._handle_function_call(event)
 

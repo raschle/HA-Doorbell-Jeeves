@@ -1979,6 +1979,7 @@ class JeevesSessionManager:
             on_tool_call=self._handle_tool_call,
             on_session_end=self._handle_session_end,
             on_transcript=self._handle_transcript,
+            on_turn_complete=self._handle_model_turn_complete,
         )
 
     def _handle_model_turn_complete(self, turn_count: int) -> None:

@@ -26,8 +26,16 @@ class BaseRealtimeClient(ABC):
         """Return a summary of the conversation so far."""
 
     @abstractmethod
-    async def connect(self) -> None:
-        """Establish the real-time session."""
+    async def connect(self, greeting_text: str = "") -> None:
+        """Establish the real-time session and optionally request a spoken greeting."""
+
+    @abstractmethod
+    async def enable_deferred_tools_after_greeting(self, notify_instruction: str = "") -> bool:
+        """Enable post-greeting tool calls and optionally request a notification."""
+
+    @abstractmethod
+    async def inject_pending_reference_images(self) -> None:
+        """Send reference images deferred during the greeting."""
 
     @abstractmethod
     async def disconnect(self) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.ha_doorbell_jeeves.openai_client import OpenAIRealtimeClient
 
@@ -62,7 +63,7 @@ def test_openai_function_call_injects_pending_image_after_output() -> None:
         assert ws.items[0]["type"] == "function_call_output"
         assert ws.items[1]["type"] == "message"
         assert ws.items[1]["content"][0]["type"] == "input_image"
-        assert ws.items[1]["content"][0]["image"] == "aGVsbG8="
+        assert ws.items[1]["content"][0]["image_url"] == "data:image/jpeg;base64,aGVsbG8="
         assert ws.response_calls == 1
         assert client._pending_tool_image is None
 
@@ -92,3 +93,46 @@ def test_openai_function_call_handles_malformed_json_arguments() -> None:
 
     asyncio.run(_run())
 
+
+def test_openai_connect_with_and_without_greeting() -> None:
+    async def _run(greeting: str) -> None:
+        client = _build_client(AsyncMock())
+        turns = []
+        client._on_turn_complete = turns.append
+        ws = MagicMock()
+        ws.session.update = AsyncMock()
+        ws.conversation.item.create = AsyncMock()
+        ws.response.create = AsyncMock()
+        connection = MagicMock()
+        connection.__aenter__.return_value = ws
+        with patch("custom_components.ha_doorbell_jeeves.openai_client.openai.AsyncOpenAI") as sdk:
+            sdk.return_value.realtime.connect.return_value = connection
+            sdk.return_value.close = AsyncMock()
+            if greeting:
+                await client.connect(greeting_text=greeting)
+            else:
+                await client.connect()
+            sdk.return_value.realtime.connect.assert_called_once_with(model="model")
+            ws.session.update.assert_awaited_once()
+            if greeting:
+                ws.conversation.item.create.assert_awaited_once_with(item={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": greeting}],
+                })
+                ws.response.create.assert_awaited_once_with(response={"tool_choice": "none"})
+                await client._process_event(SimpleNamespace(
+                    type="response.done", response=SimpleNamespace(status="completed")
+                ))
+                assert turns == [1]
+                assert await client.enable_deferred_tools_after_greeting("Notify the homeowner")
+                assert ws.response.create.await_count == 2
+            else:
+                ws.conversation.item.create.assert_not_awaited()
+                ws.response.create.assert_not_awaited()
+            await client.disconnect()
+            connection.__aexit__.assert_awaited_once()
+            sdk.return_value.close.assert_awaited_once()
+
+    asyncio.run(_run("Greet the visitor"))
+    asyncio.run(_run(""))
