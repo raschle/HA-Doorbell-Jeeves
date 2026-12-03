@@ -39,8 +39,10 @@
 | Provider | Models | Use Case |
 |----------|--------|----------|
 | **Google Gemini** | `gemini-2.5-flash-native-audio-dialog` | Best native audio quality |
-| **OpenAI** | `gpt-4o-realtime-preview` | Alternative cloud provider |
+| **OpenAI** | `gpt-realtime-2.1-mini` | Alternative cloud provider |
 | **Local (OpenAI-compatible)** | Any model via custom base URL | Privacy, offline, self-hosted |
+
+On OpenAI’s cloud endpoint, if the project cannot access `gpt-realtime-2.1-mini`, Jeeves retries once with `gpt-realtime-mini` for that session. You can choose a model under **Configure → General**.
 
 For local models, select "OpenAI / Compatible" and set the base URL to your server (e.g., `http://192.168.1.100:8080/v1`). Compatible with LocalAI, vLLM, Ollama (with OpenAI adapter), and any server implementing the OpenAI Realtime API.
 
@@ -73,7 +75,7 @@ For local models, select "OpenAI / Compatible" and set the base URL to your serv
 
 ### When to use
 - ✅ **Enable** if your voice model is `gemini-2.5-flash-native-audio-dialog` (no native tool support)
-- ❌ **Disable** if using `gpt-4o-realtime-preview` or `gemini-2.0-flash-live-001` (these support tools natively)
+- ❌ **Disable** if using `gpt-realtime-2.1-mini` or `gemini-2.0-flash-live-001` (these support tools natively)
 
 ---
 

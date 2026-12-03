@@ -122,9 +122,10 @@ DEFAULT_PROVIDER = PROVIDER_GEMINI
 # Default model names — used only as initial suggestions in the config UI.
 # Users can change these to any compatible model via the integration options.
 DEFAULT_MODEL_GEMINI = "gemini-2.5-flash-native-audio-latest"
-DEFAULT_MODEL_OPENAI = "gpt-4o-realtime-preview"
+DEFAULT_MODEL_OPENAI = "gpt-realtime-2.1-mini"
 DEFAULT_TOOL_MODEL_GEMINI = "gemini-3.1-flash-lite"
 DEFAULT_TOOL_MODEL_OPENAI = "gpt-4.1"
+DEFAULT_TEXT_MODEL_OPENAI = "gpt-4.1-mini"
 DEFAULT_TEXT_MODEL_GEMINI = "gemini-3.1-flash-lite"
 DEFAULT_VISION_FPS = 1.0
 DEFAULT_SESSION_TIMEOUT = 120

@@ -456,3 +456,56 @@ def test_resolve_camera_entity_prefers_managed_camera_over_unmanaged_state() -> 
 
     assert manager._resolve_camera_entity("camera.raw_reolink") == "camera.entree"
     assert manager._config[CONF_CAMERA_ENTITY] == "camera.entree"
+
+
+def test_openai_recap_uses_voice_key_and_handles_legacy_text_model() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    async def _run() -> None:
+        manager = JeevesSessionManager.__new__(JeevesSessionManager)
+        manager._config = {
+            "provider": "openai", "api_key": "voice-key", "tool_api_key": "unused",
+            "text_model": "gemini-3.1-flash-lite",
+        }
+        manager._transcript_history = [{"role": "user", "text": "Delivery"}]
+        with patch("openai.AsyncOpenAI") as factory:
+            create = AsyncMock(return_value=SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(content='{"summary":"Delivery"}'))
+            ]))
+            factory.return_value.__aenter__.return_value.chat.completions.create = create
+            recap = await manager._generate_session_recap("visitor left", "cGhvdG8=")
+            factory.assert_called_once_with(api_key="voice-key", base_url=None)
+            assert recap["summary"] == "Delivery"
+            kwargs = create.await_args.kwargs
+            assert kwargs["model"] == "gpt-4.1-mini"
+            content = kwargs["messages"][0]["content"]
+            assert "user: Delivery" in content[0]["text"]
+            assert content[1]["image_url"]["url"] == "data:image/jpeg;base64,cGhvdG8="
+
+    asyncio.run(_run())
+
+
+def test_reolink_talk_packet_without_library_xml_header(monkeypatch: Any) -> None:
+    import sys
+    from unittest.mock import AsyncMock
+    from xml.etree import ElementTree
+
+    from custom_components.ha_doorbell_jeeves.reolink_audio import ReolinkAudioHandler
+
+    util = SimpleNamespace(HEADER_MAGIC="f0debc0a", EncType=SimpleNamespace(BC="bc", AES="aes"))
+    monkeypatch.setitem(sys.modules, "reolink_aio.baichuan", SimpleNamespace(util=util))
+    send = AsyncMock()
+    handler = ReolinkAudioHandler.__new__(ReolinkAudioHandler)
+    handler._talk_baichuan = SimpleNamespace(
+        _mess_id=0, _aes_encrypt=bytes, _connection=SimpleNamespace(send_without_wait=send)
+    )
+    handler._talk_enc_type = "aes"
+    asyncio.run(handler._send_talk_binary(0, b"audio"))
+    packet = send.await_args.args[0]
+    assert int.from_bytes(packet[4:8], "little") == 202
+    assert int.from_bytes(packet[8:12], "little") == len(packet) - 24
+    offset = 24 + int.from_bytes(packet[20:24], "little")
+    extension = ElementTree.fromstring(packet[24:offset])
+    assert extension.findtext("binaryData") == "1"
+    assert extension.findtext("channelId") == "0"
+    assert packet[offset:] == b"audio"

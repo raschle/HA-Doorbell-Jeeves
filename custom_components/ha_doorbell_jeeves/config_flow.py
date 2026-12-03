@@ -99,6 +99,7 @@ from .const import (
     DEFAULT_HANG_TIMEOUT,
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_TEXT_MODEL_GEMINI,
+    DEFAULT_TEXT_MODEL_OPENAI,
     DEFAULT_TOOL_MODEL_GEMINI,
     DEFAULT_TOOL_MODEL_OPENAI,
     DEFAULT_VALIDATOR_MODEL,
@@ -758,7 +759,14 @@ class DoorbellJeevesOptionsFlow(OptionsFlow):
         provider = self._data.get(CONF_PROVIDER, PROVIDER_GEMINI)
         default_model = DEFAULT_MODEL_GEMINI if provider == PROVIDER_GEMINI else DEFAULT_MODEL_OPENAI
         default_voice = DEFAULT_VOICE_GEMINI if provider == PROVIDER_GEMINI else DEFAULT_VOICE_OPENAI
-        default_text_model = self._data.get(CONF_TEXT_MODEL) or DEFAULT_TEXT_MODEL_GEMINI
+        text_provider = provider
+        if self._data.get(CONF_DUAL_MODEL_ENABLED):
+            text_provider = self._data.get(CONF_TOOL_PROVIDER) or provider
+        default_text_model = self._data.get(CONF_TEXT_MODEL)
+        if text_provider == PROVIDER_GEMINI:
+            default_text_model = default_text_model or DEFAULT_TEXT_MODEL_GEMINI
+        elif not default_text_model or default_text_model == DEFAULT_TEXT_MODEL_GEMINI:
+            default_text_model = DEFAULT_TEXT_MODEL_OPENAI
         return self.async_show_form(
             step_id="general",
             data_schema=vol.Schema(

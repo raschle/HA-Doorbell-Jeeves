@@ -69,10 +69,12 @@ from .const import (
     DEFAULT_MAX_SESSION_TIMEOUT,
     DEFAULT_MEMORY_RETENTION_DAYS,
     DEFAULT_MODEL_GEMINI,
+    DEFAULT_MODEL_OPENAI,
     DEFAULT_SESSION_TIMEOUT,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_TEXT_MODEL_GEMINI,
+    DEFAULT_TEXT_MODEL_OPENAI,
     DEFAULT_TOOL_MODEL_GEMINI,
     DEFAULT_TOOL_MODEL_OPENAI,
     DEFAULT_VISION_FPS,
@@ -143,6 +145,7 @@ class JeevesSessionManager:
 
         # Mic forwarder queue/task (decouples ffmpeg reads from API send latency)
         self._mic_queue: asyncio.Queue[bytes] | None = None
+        self._mic_start_task: asyncio.Task[None] | None = None
         self._mic_forward_task: asyncio.Task[None] | None = None
         self._mic_rx_count = 0
         self._mic_dropped_count = 0
@@ -457,7 +460,8 @@ class JeevesSessionManager:
             config = self._config
             provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
             api_key: str = config[CONF_API_KEY]
-            model: str = config.get(CONF_MODEL, DEFAULT_MODEL_GEMINI)
+            default_model = DEFAULT_MODEL_GEMINI if provider == PROVIDER_GEMINI else DEFAULT_MODEL_OPENAI
+            model: str = (config.get(CONF_MODEL) or default_model).strip()
             dual_model = config.get(CONF_DUAL_MODEL_ENABLED, False)
             fps = float(config.get(CONF_VISION_FPS, DEFAULT_VISION_FPS))
 
@@ -674,6 +678,7 @@ class JeevesSessionManager:
         if self._tool_router:
             self._tool_router.stop()
 
+        await self._cancel_mic_start()
         if self._talk_monitor:
             await self._talk_monitor.stop()
             self._talk_monitor = None
@@ -901,6 +906,13 @@ class JeevesSessionManager:
             )
             self._interrupt_detector.start()
             _LOGGER.info("Audio energy interrupt detector active (threshold=%d)", threshold)
+
+    async def _cancel_mic_start(self) -> None:
+        task = self._mic_start_task
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._mic_start_task = None
 
     async def _start_reolink_audio_background(
         self,
@@ -2040,7 +2052,7 @@ class JeevesSessionManager:
         reolink_mode = config.get(CONF_AUDIO_MODE) == AUDIO_MODE_REOLINK
         if reolink_mode:
             _LOGGER.warning("Starting Reolink microphone/takeover monitoring after greeting turn completed")
-            asyncio.create_task(
+            self._mic_start_task = asyncio.create_task(
                 self._start_reolink_audio_background(config, input_only=True)
             )
         else:
@@ -2455,6 +2467,7 @@ class JeevesSessionManager:
 
             if self._tool_router:
                 self._tool_router.stop()
+            await self._cancel_mic_start()
             if self._talk_monitor:
                 await self._talk_monitor.stop()
                 self._talk_monitor = None
@@ -2740,70 +2753,87 @@ class JeevesSessionManager:
     async def _generate_session_recap(
         self, outcome: str, snapshot_b64: str
     ) -> dict[str, str]:
-        """Use Gemini to summarize the session, with a safe fallback."""
+        """Summarize with the configured provider, falling back to the transcript."""
         transcript_text = self._conversation_text()
-        provider = self._config.get(CONF_PROVIDER, PROVIDER_GEMINI)
-        voice_api_key = self._config.get(CONF_API_KEY, "")
-        # Use text model API key (fall back to tool key, then voice key)
-        api_key = (
-            self._config.get(CONF_TOOL_API_KEY)
-            or voice_api_key
-        )
+        config = self._config
+        voice_provider = config.get(CONF_PROVIDER, PROVIDER_GEMINI)
+        use_tool = config.get(CONF_DUAL_MODEL_ENABLED, False)
+        provider = (config.get(CONF_TOOL_PROVIDER) or voice_provider) if use_tool else voice_provider
+        api_key = config.get(CONF_TOOL_API_KEY) if use_tool else None
+        base_url = config.get(CONF_TOOL_BASE_URL) if use_tool else None
+        if provider == voice_provider:
+            api_key = api_key or config.get(CONF_API_KEY)
+            base_url = base_url or config.get(CONF_API_BASE_URL)
         if not api_key:
             return self._fallback_session_recap(outcome)
 
+        model = config.get(CONF_TEXT_MODEL)
+        if provider != PROVIDER_GEMINI and model == DEFAULT_TEXT_MODEL_GEMINI and not base_url:
+            model = None  # Older options forms supplied the Gemini default for OpenAI.
+        if not model and use_tool:
+            model = config.get(CONF_TOOL_MODEL)
+        prompt = (
+            "You are summarizing a doorbell conversation for the homeowner's records. "
+            "Return a JSON object with these keys:\n"
+            "- visitor_name: The visitor's name if known/given, else empty string\n"
+            "- visitor_description: Physical description of the visitor if visible (clothing, features, vehicle)\n"
+            "- summary: A COMPLETE narrative of the entire interaction. Include:\n"
+            "  * Why the visitor came (delivery, looking for someone, asking something, etc.)\n"
+            "  * What was discussed in detail (specific requests, information exchanged)\n"
+            "  * What decisions were made (by both parties - including refusals)\n"
+            "  * What actions the agent took (opened gate, sent notification, etc.)\n"
+            "  * Any specific details mentioned (package sizes, relay points, phone numbers, names)\n"
+            "  * The final outcome and any promises/commitments made\n"
+            "  Do NOT include the initial greeting. Focus on substantive content.\n"
+            "- outcome: Brief outcome category (e.g., 'package_delivered', 'visitor_left_message', "
+            "'access_granted', 'redirected_to_relay', 'suspicious_activity', 'no_answer')\n\n"
+            f"Session ended with outcome: {outcome}\n\n"
+            f"Full transcript:\n{transcript_text or '[no transcript captured]'}"
+        )
         try:
-            from google import genai  # noqa: PLC0415
-            from google.genai import types  # noqa: PLC0415
+            if provider == PROVIDER_GEMINI:
+                from google import genai
+                from google.genai import types
 
-            # Prefer explicit text_model, fall back to tool_model, then default
-            model = (
-                self._config.get(CONF_TEXT_MODEL)
-                or self._config.get(CONF_TOOL_MODEL)
-                or DEFAULT_TEXT_MODEL_GEMINI
-            )
-            client = await asyncio.to_thread(genai.Client, api_key=api_key)
-            parts: list[Any] = [
-                types.Part(
-                    text=(
-                        "You are summarizing a doorbell conversation for the homeowner's records. "
-                        "Return a JSON object with these keys:\n"
-                        "- visitor_name: The visitor's name if known/given, else empty string\n"
-                        "- visitor_description: Physical description of the visitor if visible (clothing, features, vehicle)\n"
-                        "- summary: A COMPLETE narrative of the entire interaction. Include:\n"
-                        "  * Why the visitor came (delivery, looking for someone, asking something, etc.)\n"
-                        "  * What was discussed in detail (specific requests, information exchanged)\n"
-                        "  * What decisions were made (by both parties - including refusals)\n"
-                        "  * What actions the agent took (opened gate, sent notification, etc.)\n"
-                        "  * Any specific details mentioned (package sizes, relay points, phone numbers, names)\n"
-                        "  * The final outcome and any promises/commitments made\n"
-                        "  Do NOT include the initial greeting. Focus on substantive content.\n"
-                        "- outcome: Brief outcome category (e.g., 'package_delivered', 'visitor_left_message', "
-                        "'access_granted', 'redirected_to_relay', 'suspicious_activity', 'no_answer')\n\n"
-                        f"Session ended with outcome: {outcome}\n\n"
-                        f"Full transcript:\n{transcript_text or '[no transcript captured]'}"
-                    )
-                )
-            ]
-            if snapshot_b64:
-                parts.append(
-                    types.Part(
-                        inline_data=types.Blob(
-                            data=base64.b64decode(snapshot_b64), mime_type="image/jpeg"
+                model = model or DEFAULT_TEXT_MODEL_GEMINI
+                client = await asyncio.to_thread(genai.Client, api_key=api_key)
+                parts = [types.Part(text=prompt)]
+                if snapshot_b64:
+                    parts.append(
+                        types.Part(
+                            inline_data=types.Blob(
+                                data=base64.b64decode(snapshot_b64), mime_type="image/jpeg"
+                            )
                         )
                     )
+                    parts.append(types.Part(text="[Visitor snapshot at end of session]"))
+                response = await asyncio.to_thread(
+                    client.models.generate_content,
+                    model=model,
+                    contents=[types.Content(role="user", parts=parts)],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
                 )
-                parts.append(types.Part(text="[Visitor snapshot at end of session]"))
-            response = await asyncio.to_thread(
-                client.models.generate_content,
-                model=model,
-                contents=[types.Content(role="user", parts=parts)],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-            recap = json.loads((response.text or "{}").strip())
+                text = response.text
+            else:
+                from openai import AsyncOpenAI
+
+                content = [{"type": "text", "text": prompt}]
+                if snapshot_b64:
+                    content.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{snapshot_b64}"},
+                    })
+                async with AsyncOpenAI(api_key=api_key, base_url=base_url or None) as client:
+                    completion = await client.chat.completions.create(
+                        model=model or DEFAULT_TEXT_MODEL_OPENAI,
+                        messages=[{"role": "user", "content": content}],
+                        response_format={"type": "json_object"},
+                    )
+                text = completion.choices[0].message.content
+            recap = json.loads((text or "{}").strip())
             return {
                 "visitor_description": recap.get("visitor_description", "Unknown visitor"),
                 "summary": recap.get("summary", "Doorbell session ended."),
@@ -2811,7 +2841,7 @@ class JeevesSessionManager:
                 "visitor_name": recap.get("visitor_name", ""),
             }
         except Exception:
-            _LOGGER.exception("Failed to generate Gemini session recap")
+            _LOGGER.exception("Failed to generate %s session recap", provider)
             return self._fallback_session_recap(outcome)
 
     def _fallback_session_recap(self, outcome: str) -> dict[str, str]:

@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+import pytest
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from custom_components.ha_doorbell_jeeves.openai_client import OpenAIRealtimeClient
 
@@ -136,3 +140,55 @@ def test_openai_connect_with_and_without_greeting() -> None:
 
     asyncio.run(_run("Greet the visitor"))
     asyncio.run(_run(""))
+
+@pytest.mark.parametrize("first_event", ["close", "error"])
+def test_cloud_model_rejection_retries_before_greeting(first_event: str) -> None:
+    async def _run() -> None:
+        client = _build_client(AsyncMock())
+        client._model = "gpt-realtime-2.1-mini"
+        rejected, accepted = MagicMock(), MagicMock()
+        denied_ws = rejected.__aenter__.return_value
+        if first_event == "close":
+            close = Close(3003, "invalid_request_error.model_not_found")
+            denied_ws.recv = AsyncMock(side_effect=ConnectionClosedError(close, close, True))
+        else:
+            denied_ws.recv = AsyncMock(return_value=SimpleNamespace(
+                type="error", error=SimpleNamespace(code="model_not_found")
+            ))
+        ws = accepted.__aenter__.return_value
+        ws.recv = AsyncMock(return_value=SimpleNamespace(type="session.created"))
+        ws.session.update = AsyncMock()
+        ws.conversation.item.create = AsyncMock()
+        ws.response.create = AsyncMock()
+        with patch("custom_components.ha_doorbell_jeeves.openai_client.openai.AsyncOpenAI") as factory:
+            sdk = factory.return_value
+            sdk.base_url = "https://api.openai.com/v1/"
+            sdk.close = AsyncMock()
+            sdk.realtime.connect.side_effect = [rejected, accepted]
+            await client.connect(greeting_text="Bonjour")
+            assert sdk.realtime.connect.call_args_list == [
+                call(model="gpt-realtime-2.1-mini"), call(model="gpt-realtime-mini")
+            ]
+            rejected.__aexit__.assert_awaited_once()
+            denied_ws.conversation.item.create.assert_not_called()
+            ws.response.create.assert_awaited_once()
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_openai_media_state_across_response() -> None:
+    async def _run() -> None:
+        client = _build_client(AsyncMock())
+        assert not client._vision_paused
+        assert not client._tool_call_pending
+        client._vision_paused = True
+        await client._process_event(SimpleNamespace(type="response.created"))
+        assert client.model_generating
+        assert not client._vision_paused
+        await client._process_event(SimpleNamespace(
+            type="response.done", response=SimpleNamespace(status="completed")
+        ))
+        assert not client.model_generating
+
+    asyncio.run(_run())

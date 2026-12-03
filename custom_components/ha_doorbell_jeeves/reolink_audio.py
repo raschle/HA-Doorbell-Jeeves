@@ -1734,6 +1734,9 @@ class ReolinkAudioHandler:
                             expected_stream_end = now + play_duration
                         elif chunks_sent % 50 == 0:
                             _LOGGER.warning("Audio output progress: %d payloads sent", chunks_sent)
+                    except (AttributeError, TypeError, ImportError):
+                        # A local packet-building error says nothing about speaker ownership.
+                        raise
                     except Exception as exc:
                         consecutive_send_failures += 1
                         if consecutive_send_failures <= 3:
@@ -2095,7 +2098,6 @@ class ReolinkAudioHandler:
           - Raw BcMedia binary payload (unencrypted)
         """
         from reolink_aio.baichuan import util as bc_util  # noqa: PLC0415
-        from reolink_aio.baichuan import xmls  # noqa: PLC0415
 
         bc = getattr(self, "_talk_baichuan", None) or self._baichuan
         if not bc:
@@ -2105,18 +2107,22 @@ class ReolinkAudioHandler:
         ch_id = channel + 1
 
         ext = (
-            xmls.XML_HEADER
-            + '<Extension version="1.1">\n'
-            + "<binaryData>1</binaryData>\n"
-            + f"<channelId>{channel}</channelId>\n"
-            + "</Extension>\n"
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<Extension version="1.1">\n'
+            "<binaryData>1</binaryData>\n"
+            f"<channelId>{channel}</channelId>\n"
+            "</Extension>\n"
         )
 
         # Encrypt the Extension XML
         if enc_type == bc_util.EncType.BC:
             enc_ext = bc_util.encrypt_baichuan(ext, ch_id)
         else:
-            enc_ext = bc._aes_encrypt(ext)
+            try:
+                enc_ext = bc._aes_encrypt(ext.encode("utf-8"))
+            except AttributeError:
+                # Older reolink_aio versions encode the XML string internally.
+                enc_ext = bc._aes_encrypt(ext)
 
         payload_offset = len(enc_ext)
         mess_len = payload_offset + len(binary_payload)
@@ -2142,7 +2148,10 @@ class ReolinkAudioHandler:
         packet = header + enc_ext + binary_payload
 
         # Write directly to the transport — no response expected for audio data
-        if hasattr(bc, "_mutex") and hasattr(bc, "_transport"):
+        connection = getattr(bc, "_connection", None)
+        if hasattr(connection, "send_without_wait"):
+            await connection.send_without_wait(packet)
+        elif hasattr(bc, "_mutex") and hasattr(bc, "_transport"):
             async with bc._mutex:
                 bc._transport.write(packet)
         elif hasattr(bc, "_protocol") and hasattr(bc._protocol, "transport"):

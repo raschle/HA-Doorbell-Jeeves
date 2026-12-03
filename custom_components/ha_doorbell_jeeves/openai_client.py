@@ -10,10 +10,16 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import openai
+from websockets.exceptions import ConnectionClosed
 
 from .client_base import BaseRealtimeClient
+from .const import DEFAULT_MODEL_OPENAI
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ModelUnavailable(Exception):
+    """The server rejected the requested model at session creation."""
 
 
 class OpenAIRealtimeClient(BaseRealtimeClient):
@@ -49,6 +55,9 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
 
         self._on_turn_complete = on_turn_complete
         self._turns_completed = 0
+        self._vision_paused = False
+        self._model_generating = False
+        self._tool_call_pending = False
         self._sdk: openai.AsyncOpenAI | None = None
         self._connection: Any = None
         self._ws: Any = None
@@ -56,6 +65,10 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         self._connected = False
         self._conversation_turns: list[dict[str, str]] = []
         self._pending_tool_image: tuple[str, str, str] | None = None
+
+    @property
+    def model_generating(self) -> bool:
+        return self._model_generating
 
     @property
     def connected(self) -> bool:
@@ -74,18 +87,49 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
             client_kwargs["base_url"] = self._base_url
 
         self._sdk = openai.AsyncOpenAI(**client_kwargs)
-        self._connection = self._sdk.realtime.connect(model=self._model)
-        self._ws = await self._connection.__aenter__()
-        self._connected = True
+        cloud = str(self._sdk.base_url).rstrip("/") == "https://api.openai.com/v1"
+        models = [self._model]
+        if cloud and self._model == DEFAULT_MODEL_OPENAI:
+            models.append("gpt-realtime-mini")
 
-        await self._configure_session()
+        for model in models:
+            self._connection = self._sdk.realtime.connect(model=model)
+            try:
+                self._ws = await self._connection.__aenter__()
+                if cloud:
+                    # A successful WebSocket upgrade can precede a model rejection.
+                    async with asyncio.timeout(15):
+                        first = await self._ws.recv()
+                    if first.type == "error":
+                        if first.error.code == "model_not_found":
+                            raise _ModelUnavailable(model)
+                        raise RuntimeError(f"OpenAI rejected session startup: {first.error.message}")
+                    if first.type != "session.created":
+                        raise RuntimeError(f"Unexpected OpenAI startup event: {first.type}")
+                await self._configure_session()
+                break
+            except (ConnectionClosed, _ModelUnavailable) as exc:
+                if isinstance(exc, ConnectionClosed) and (
+                    not exc.rcvd or exc.rcvd.reason.split(".")[-1] != "model_not_found"
+                ):
+                    raise
+                if model == models[-1]:
+                    raise RuntimeError(
+                        f"The configured endpoint rejected Realtime model {model!r}. "
+                        "In Doorbell Jeeves > Configure > General, select a Realtime model "
+                        "available to this API key and verify the API Base URL."
+                    ) from exc
+                await self._connection.__aexit__(None, None, None)
+                self._connection = self._ws = None
+                _LOGGER.warning("OpenAI rejected model %s. Retrying with %s", model, models[-1])
+        self._connected = True
         self._turns_completed = 0
         if greeting_text:
             await self._send_text_turn(greeting_text, greeting=True)
         else:
             await self.inject_pending_reference_images()
         self._receive_task = asyncio.create_task(self._receive_loop())
-        _LOGGER.info("OpenAI Realtime connected (model=%s, voice=%s)", self._model, self._voice)
+        _LOGGER.info("OpenAI Realtime connected (model=%s, voice=%s)", model, self._voice)
 
     async def disconnect(self) -> None:
         self._connected = False
@@ -230,7 +274,10 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
     async def _process_event(self, event: Any) -> None:
         event_type = getattr(event, "type", "")
 
-        if event_type in ("response.output_audio.delta", "response.audio.delta"):
+        if event_type == "response.created":
+            self._model_generating = True
+            self._vision_paused = False
+        elif event_type in ("response.output_audio.delta", "response.audio.delta"):
             audio_bytes = base64.b64decode(event.delta)
             self._on_audio_output(audio_bytes)
         elif event_type == "conversation.item.input_audio_transcription.completed":
@@ -244,6 +291,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
                 self._conversation_turns.append({"role": "assistant", "text": text})
                 self._on_transcript("assistant", text)
         elif event_type == "response.done":
+            self._model_generating = False
             if event.response.status != "completed":
                 _LOGGER.warning("OpenAI response %s: %s", event.response.status, event.response.status_details)
                 if not self._turns_completed:
@@ -256,7 +304,11 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         elif event_type == "error":
             _LOGGER.error("OpenAI Realtime error: %s", event.error)
         elif event_type == "response.function_call_arguments.done":
-            await self._handle_function_call(event)
+            self._tool_call_pending = True
+            try:
+                await self._handle_function_call(event)
+            finally:
+                self._tool_call_pending = False
 
     async def _handle_function_call(self, event: Any) -> None:
         call_id = getattr(event, "call_id", "")
@@ -297,4 +349,5 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
                         )
                 await self._ws.response.create()
             except Exception:
+                self._vision_paused = False
                 _LOGGER.exception("Failed to send function output")
