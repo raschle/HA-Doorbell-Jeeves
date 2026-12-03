@@ -1774,7 +1774,7 @@ class JeevesSessionManager:
                     # and prevents the Gemini session from timing out due to perceived inactivity)
                     self._last_model_activity = time.time()
                 except Exception:
-                    _LOGGER.warning("Monitor inject failed (session may have ended)")
+                    _LOGGER.exception("Monitor inject failed")
                     break
         except asyncio.CancelledError:
             pass
@@ -2015,10 +2015,10 @@ class JeevesSessionManager:
             notify_instruction = ""
             if notify_after_greeting:
                 notify_instruction = (
-                    "Now SILENTLY call the send_notification tool to alert the homeowner. "
+                    "Silently use an available homeowner notification tool if configured. "
                     "Include a brief description of what you see in the notification message. "
                     "Produce ZERO audio — only a silent tool call. "
-                    "After the tool call, briefly ask how you can help in the language of your greeting."
+                    "After the tool call, wait silently for the visitor to speak."
                 )
             if not await client.enable_deferred_tools_after_greeting(notify_instruction):
                 return
@@ -2520,6 +2520,8 @@ class JeevesSessionManager:
 
                 # Echo gate: suppress mic while AI output is recent
                 now = time.time()
+                if self._audio_handler and self._audio_handler.has_pending_audio:
+                    self._ai_last_output_time = now
                 if self._ai_last_output_time > 0 and (now - self._ai_last_output_time) < self._echo_gate_hold_sec:
                     echo_suppressed += 1
                     gate_was_closed = True
@@ -2569,7 +2571,7 @@ class JeevesSessionManager:
                             if segment:
                                 segments.append(segment)
                         for idx, segment in enumerate(segments):
-                            await self._client.send_audio(segment)
+                            await self._client.send_microphone_audio(segment)
                             # Pace sends at real-time rate (skip delay on last segment)
                             if idx < len(segments) - 1:
                                 await asyncio.sleep(SEGMENT_INTERVAL)

@@ -1184,6 +1184,13 @@ def build_openai_tools(
                 },
             })
 
+    tools.append({
+        "type": "function",
+        "name": "no_action_needed",
+        "description": "Silently acknowledge a routine monitoring check when nothing needs attention.",
+        "parameters": {"type": "object", "properties": {}},
+    })
+
     # Notification tools
     for target in store.notification_targets:
         tool_name = f"notify_{_slugify(target.name)}"

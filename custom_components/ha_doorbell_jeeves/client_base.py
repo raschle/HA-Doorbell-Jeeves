@@ -45,6 +45,10 @@ class BaseRealtimeClient(ABC):
     async def send_audio(self, pcm_bytes: bytes) -> None:
         """Send raw PCM audio into the session."""
 
+    async def send_microphone_audio(self, pcm_bytes: bytes) -> None:
+        """Forward the Reolink microphone stream (16 kHz mono PCM16)."""
+        await self.send_audio(pcm_bytes)
+
     @abstractmethod
     async def send_image(self, image_base64: str, mime_type: str = "image/jpeg") -> None:
         """Inject an image frame into the session."""
@@ -56,6 +60,7 @@ class BaseRealtimeClient(ABC):
         image_base64: str | None = None,
         mime_type: str = "image/jpeg",
         turn_complete: bool = True,
+        monitor: bool = False,
     ) -> None:
         """Inject a text context message into the session (for tool results in dual-model mode)."""
 

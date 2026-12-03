@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import audioop
 import base64
 import json
 import logging
@@ -54,6 +55,8 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         self._on_transcript = on_transcript
 
         self._on_turn_complete = on_turn_complete
+        self._mic_rate_state = None
+        self._silent_response_id: str | None = None
         self._turns_completed = 0
         self._vision_paused = False
         self._model_generating = False
@@ -125,7 +128,7 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         self._connected = True
         self._turns_completed = 0
         if greeting_text:
-            await self._send_text_turn(greeting_text, greeting=True)
+            await self._send_greeting(greeting_text)
         else:
             await self.inject_pending_reference_images()
         self._receive_task = asyncio.create_task(self._receive_loop())
@@ -149,6 +152,8 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         if self._sdk:
             await self._sdk.close()
             self._sdk = None
+        self._mic_rate_state = None
+        self._silent_response_id = None
         self._conversation_turns.clear()
         _LOGGER.info("OpenAI Realtime disconnected")
 
@@ -160,6 +165,12 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
             await self._ws.input_audio_buffer.append(audio=audio_b64)
         except Exception:
             _LOGGER.exception("Failed to send audio to OpenAI")
+
+    async def send_microphone_audio(self, pcm_bytes: bytes) -> None:
+        pcm_24k, self._mic_rate_state = audioop.ratecv(
+            pcm_bytes, 2, 1, 16000, 24000, self._mic_rate_state
+        )
+        await self.send_audio(pcm_24k)
 
     async def send_image(self, image_base64: str, mime_type: str = "image/jpeg") -> None:
         if not self._ws or not self._connected:
@@ -181,11 +192,21 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         image_base64: str | None = None,
         mime_type: str = "image/jpeg",
         turn_complete: bool = True,
+        monitor: bool = False,
     ) -> None:
         """Inject a text message into the realtime session (used by tool router for results)."""
         if not self._ws or not self._connected:
             return
         try:
+            if monitor:
+                monitor_tools = [
+                    tool for tool in self._tools
+                    if tool["name"] in ("no_action_needed", "end_conversation")
+                    or tool["name"].startswith("notify_")
+                ]
+                if monitor_tools and not self.model_generating:
+                    await self._request_silent_turn(text, monitor_tools)
+                return
             content: list[dict[str, Any]] = [{"type": "input_text", "text": text}]
             if image_base64:
                 content.append({"type": "input_image", "image_url": f"data:{mime_type};base64,{image_base64}"})
@@ -196,6 +217,8 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
                     "content": content,
                 }
             )
+            if turn_complete:
+                await self._ws.response.create()
         except Exception:
             _LOGGER.exception("Failed to inject context to OpenAI")
 
@@ -223,22 +246,29 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
             session_config["tool_choice"] = "auto"
         await self._ws.session.update(session=session_config)
 
-    async def _send_text_turn(self, text: str, *, greeting: bool = False) -> None:
+    async def _send_greeting(self, text: str) -> None:
         await self._ws.conversation.item.create(item={
             "type": "message",
             "role": "user",
             "content": [{"type": "input_text", "text": text}],
         })
-        if greeting:
-            await self._ws.response.create(response={"tool_choice": "none"})
-        else:
-            await self._ws.response.create()
+        await self._ws.response.create(response={"tool_choice": "none"})
 
     async def enable_deferred_tools_after_greeting(self, notify_instruction: str = "") -> bool:
         """Tools are already configured and available after the greeting response."""
-        if self._connected and notify_instruction:
-            await self._send_text_turn(notify_instruction)
+        notify_tools = [tool for tool in self._tools if tool["name"].startswith("notify_")]
+        if self._connected and notify_instruction and notify_tools:
+            await self._request_silent_turn(notify_instruction, notify_tools)
         return self._connected
+
+    async def _request_silent_turn(self, instructions: str, tools: list[dict[str, Any]]) -> None:
+        await self._ws.response.create(response={
+            "instructions": instructions,
+            "output_modalities": ["text"],
+            "tools": tools,
+            "tool_choice": "required",
+            "metadata": {"jeeves_turn": "silent"},
+        })
 
     async def inject_pending_reference_images(self) -> None:
         if not self._reference_images:
@@ -275,6 +305,9 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
         event_type = getattr(event, "type", "")
 
         if event_type == "response.created":
+            response = getattr(event, "response", None)
+            if (getattr(response, "metadata", None) or {}).get("jeeves_turn") == "silent":
+                self._silent_response_id = response.id
             self._model_generating = True
             self._vision_paused = False
         elif event_type in ("response.output_audio.delta", "response.audio.delta"):
@@ -285,13 +318,15 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
             if text:
                 self._conversation_turns.append({"role": "user", "text": text})
                 self._on_transcript("user", text)
-        elif event_type in ("response.output_audio_transcript.delta", "response.audio_transcript.delta"):
-            text = getattr(event, "delta", "")
+        elif event_type in ("response.output_audio_transcript.done", "response.audio_transcript.done"):
+            text = getattr(event, "transcript", "")
             if text:
                 self._conversation_turns.append({"role": "assistant", "text": text})
                 self._on_transcript("assistant", text)
         elif event_type == "response.done":
             self._model_generating = False
+            if getattr(event.response, "id", None) == self._silent_response_id:
+                self._silent_response_id = None
             if event.response.status != "completed":
                 _LOGGER.warning("OpenAI response %s: %s", event.response.status, event.response.status_details)
                 if not self._turns_completed:
@@ -346,8 +381,10 @@ class OpenAIRealtimeClient(BaseRealtimeClient):
                             image_context,
                             image_base64=image_b64,
                             mime_type=mime_type,
+                            turn_complete=False,
                         )
-                await self._ws.response.create()
+                if not self._silent_response_id or getattr(event, "response_id", None) != self._silent_response_id:
+                    await self._ws.response.create()
             except Exception:
                 self._vision_paused = False
                 _LOGGER.exception("Failed to send function output")

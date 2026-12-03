@@ -380,6 +380,7 @@ class ReolinkAudioHandler:
         self._talk_enc_type: Any = None
         self._talk_held: bool = False  # Whether we currently hold the talk session
         self._talk_channel: int = 0
+        self._playing_chunk = False
         self._pcm_buffer: bytearray = bytearray()
         self._pcm_lock = asyncio.Lock()
         self._pcm_overflow_warned = False
@@ -506,7 +507,7 @@ class ReolinkAudioHandler:
     @property
     def has_pending_audio(self) -> bool:
         """True if there is buffered audio waiting to be sent to the speaker."""
-        return len(self._pcm_buffer) > 0
+        return self._playing_chunk or bool(self._pcm_buffer)
 
     async def start(self) -> None:
         """Start 2-way audio: output via Baichuan, input via cached method.
@@ -1635,6 +1636,7 @@ class ReolinkAudioHandler:
                 # Grab buffered PCM from AI (24kHz 16-bit mono)
                 async with self._pcm_lock:
                     chunk = bytes(self._pcm_buffer)
+                    self._playing_chunk = bool(chunk)
                     self._pcm_buffer.clear()
 
                 if not chunk:
@@ -1858,6 +1860,7 @@ class ReolinkAudioHandler:
         except Exception:
             _LOGGER.warning("Baichuan audio output loop error", exc_info=True)
         finally:
+            self._playing_chunk = False
             # Release talk session on exit
             if self._talk_held:
                 remaining = expected_stream_end - time_mod.monotonic()

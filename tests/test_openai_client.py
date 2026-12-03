@@ -130,7 +130,7 @@ def test_openai_connect_with_and_without_greeting() -> None:
                 ))
                 assert turns == [1]
                 assert await client.enable_deferred_tools_after_greeting("Notify the homeowner")
-                assert ws.response.create.await_count == 2
+                assert ws.response.create.await_count == 1  # No notification target configured.
             else:
                 ws.conversation.item.create.assert_not_awaited()
                 ws.response.create.assert_not_awaited()
@@ -190,5 +190,49 @@ def test_openai_media_state_across_response() -> None:
             type="response.done", response=SimpleNamespace(status="completed")
         ))
         assert not client.model_generating
+
+    asyncio.run(_run())
+
+def test_openai_background_tool_turns_stay_silent() -> None:
+    async def _run() -> None:
+        client = _build_client(AsyncMock(return_value={"success": True}))
+        client._connected = True
+        client._ws = ws = MagicMock()
+        ws.response.create = AsyncMock()
+        ws.conversation.item.create = AsyncMock()
+        notify = {"type": "function", "name": "notify_owner"}
+        noop = {"type": "function", "name": "no_action_needed"}
+        client._tools = [notify, noop, {"type": "function", "name": "switch_camera"}]
+        await client.enable_deferred_tools_after_greeting("Notify the homeowner")
+        request = ws.response.create.await_args.kwargs["response"]
+        assert request["tools"] == [notify]
+        assert request["output_modalities"] == ["text"]
+        assert request["tool_choice"] == "required"
+        await client._process_event(SimpleNamespace(
+            type="response.created", response=SimpleNamespace(id="r", metadata=request["metadata"])
+        ))
+        await client._process_event(SimpleNamespace(
+            type="response.function_call_arguments.done", response_id="r",
+            call_id="call", name="notify_owner", arguments="{}"
+        ))
+        ws.conversation.item.create.assert_awaited_once()
+        ws.response.create.assert_awaited_once()
+        await client._process_event(SimpleNamespace(
+            type="response.done", response=SimpleNamespace(id="r", status="completed")
+        ))
+        await client.inject_context("Check the door", monitor=True)
+        assert ws.response.create.await_args.kwargs["response"]["tools"] == [notify, noop]
+
+    asyncio.run(_run())
+
+
+def test_reolink_microphone_resampling_preserves_duration_across_chunks() -> None:
+    async def _run() -> None:
+        client = _build_client(AsyncMock())
+        client.send_audio = AsyncMock()
+        for _ in range(50):
+            await client.send_microphone_audio(bytes(640))
+        samples = sum(len(call.args[0]) // 2 for call in client.send_audio.await_args_list)
+        assert abs(samples - 24000) <= 1
 
     asyncio.run(_run())

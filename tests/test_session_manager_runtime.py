@@ -515,3 +515,36 @@ def test_reolink_talk_packet_without_library_xml_header(monkeypatch: Any) -> Non
     assert extension.findtext("binaryData") == "1"
     assert extension.findtext("channelId") == "0"
     assert packet[offset:] == b"audio"
+
+
+def test_microphone_waits_for_speaker_playback_and_echo_tail(monkeypatch: Any) -> None:
+    from unittest.mock import AsyncMock
+
+    async def _run() -> None:
+        manager = JeevesSessionManager.__new__(JeevesSessionManager)
+        manager._active = True
+        manager._client = SimpleNamespace(
+            model_generating=False, _tool_call_pending=False, send_microphone_audio=AsyncMock()
+        )
+        manager._audio_handler = SimpleNamespace(has_pending_audio=False)
+        manager._ai_last_output_time = 0.0
+        manager._echo_gate_hold_sec = 1.2
+        manager._turn_end_time = 0.0
+        chunks = iter([(10.0, True), (11.0, True), (11.5, False), (12.3, False)])
+        now = 0.0
+
+        async def next_chunk() -> bytes:
+            nonlocal now
+            now, manager._audio_handler.has_pending_audio = next(chunks)
+            return str(now).encode()
+
+        async def stop_after_forward(_data: bytes) -> None:
+            manager._active = False
+
+        monkeypatch.setattr(sm_module, "time", SimpleNamespace(time=lambda: now))
+        manager._mic_queue = SimpleNamespace(get=next_chunk)
+        manager._client.send_microphone_audio.side_effect = stop_after_forward
+        await manager._mic_forward_loop()
+        manager._client.send_microphone_audio.assert_awaited_once_with(b"12.3")
+
+    asyncio.run(_run())
