@@ -73,6 +73,7 @@ from .const import (
     DEFAULT_SESSION_TIMEOUT,
     DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_SYSTEM_PROMPT,
+    VISITOR_GREETING,
     DEFAULT_TEXT_MODEL_GEMINI,
     DEFAULT_TEXT_MODEL_OPENAI,
     DEFAULT_TOOL_MODEL_GEMINI,
@@ -527,7 +528,7 @@ class JeevesSessionManager:
                     "When you execute a tool/action (turning on lights, sending notifications, "
                     "checking cameras, unlocking doors, etc.):\n"
                     "1. NEVER announce the technical details of what you are doing. Do NOT say things "
-                    "like 'Je préviens le propriétaire' or 'Sending a notification to the owner' "
+                    "like 'Sending a notification to the owner' "
                     "or 'Turning on the light now' or 'I'm notifying the owner'.\n"
                     "2. Instead, naturally weave actions into conversation. For example:\n"
                     "   - Instead of 'I'm sending a notification': just say 'I'll let them know you're here'\n"
@@ -542,11 +543,10 @@ class JeevesSessionManager:
                     "if there is a brief pause or tool execution in between.\n"
                     "7. CRITICAL: When using view_camera or any tool that returns visual data, "
                     "NEVER describe what you see BEFORE receiving the tool result. Say ONLY a brief "
-                    "acknowledgment like 'Un instant' or 'Je vérifie' then WAIT for the result. "
+                    "acknowledgment that you are checking, then WAIT for the result. "
                     "NEVER say 'I see nothing' or 'It's empty' before the tool has completed.\n"
                     "8. After responding to the visitor, WAIT SILENTLY for them to speak next. "
-                    "Do NOT add follow-up questions like 'Est-ce que je peux faire autre chose?' "
-                    "or 'Puis-je vous aider avec autre chose?'. Let the visitor initiate.\n"
+                    "Do NOT offer further help unprompted. Let the visitor initiate.\n"
                 )
 
             if provider == PROVIDER_GEMINI:
@@ -570,23 +570,16 @@ class JeevesSessionManager:
                     config,
                 )
 
+            voice_prompt += (
+                "\n\nFollow the system prompt's language and dialect preferences for all speech "
+                "to visitors, including greetings, tool updates, and recovery messages. "
+                "Express examples in your own words in that language."
+            )
             self._security.start_session()
 
             _LOGGER.warning("Connecting to %s API...", provider)
 
-            # Build greeting text to pass to connect() for atomic burst pattern
             camera_entity = self._resolve_camera_entity(config.get(CONF_CAMERA_ENTITY, ""))
-            greeting_text = (
-                "[SYSTEM] A visitor just rang the doorbell. "
-                "START SPEAKING YOUR GREETING IMMEDIATELY — do NOT call any tools first. "
-                "Do NOT wait for vision or call view_camera before greeting. "
-                "Speak exactly one short sentence in French ending with a question. "
-                "End your turn immediately after that sentence. "
-                "Do NOT tell the visitor you are notifying anyone. "
-                "Do NOT think aloud. "
-                "Speak now."
-            )
-
             reolink_mode = config.get(CONF_AUDIO_MODE) == AUDIO_MODE_REOLINK
             if reolink_mode:
                 _LOGGER.warning("Starting Reolink speaker output before greeting")
@@ -600,7 +593,7 @@ class JeevesSessionManager:
                     _LOGGER.exception("Reolink speaker output setup failed before greeting")
 
             # Connect with greeting in atomic burst (matches reconnect pattern that never gets 1008)
-            await self._client.connect(greeting_text=greeting_text)
+            await self._client.connect(greeting_text=VISITOR_GREETING)
             self._active = True
             self._session_started_at = time.time()
             self._session_end_reason = "conversation complete"
@@ -1579,8 +1572,7 @@ class JeevesSessionManager:
             result["message"] = (
                 f"Successfully switched to {camera_entity_id}. "
                 "Both video feed and 2-way audio are now on the new camera. "
-                "You MUST now announce yourself on the new camera by saying something like "
-                "'Je suis maintenant sur la caméra [nom]' so the person near this camera knows you're there."
+                "Briefly announce your presence and name the new camera so the person there can hear you."
             )
         return result
 
@@ -1700,13 +1692,6 @@ class JeevesSessionManager:
                         "Hang detected: user spoke %.1fs ago, no model response. Restarting session.",
                         elapsed,
                     )
-                    # Determine system prompt language for the apology
-                    system_prompt = self._config.get("system_prompt", "")
-                    if "français" in system_prompt.lower() or "french" in system_prompt.lower():
-                        apology = "Désolé, j'ai rencontré un problème technique. Pouvez-vous répéter s'il vous plaît ?"
-                    else:
-                        apology = "Sorry, I encountered a technical issue. Could you please repeat?"
-
                     # Reset the input time so we don't re-trigger
                     self._last_user_input_time = 0.0
 
@@ -1715,9 +1700,9 @@ class JeevesSessionManager:
                         if self._client and self._client.connected:
                             await self._client._reconnect_session(
                                 post_reconnect_instruction=(
-                                    f"[SYSTEM] The session was automatically restarted due to a hang. "
-                                    f"Previous conversation context is preserved. "
-                                    f"Say EXACTLY: \"{apology}\" — nothing else. Do NOT repeat the greeting."
+                                    "[SYSTEM] The connection was briefly interrupted. "
+                                    "In the visitor-facing language from your system prompt, apologize "
+                                    "briefly and ask the visitor to repeat. Do not repeat the greeting."
                                 )
                             )
                             _LOGGER.warning("Hang recovery: session reconnected with apology instruction")
@@ -2033,7 +2018,7 @@ class JeevesSessionManager:
                     "Now SILENTLY call the send_notification tool to alert the homeowner. "
                     "Include a brief description of what you see in the notification message. "
                     "Produce ZERO audio — only a silent tool call. "
-                    "After the tool call, say only 'Puis-je vous aider ?' and nothing else."
+                    "After the tool call, briefly ask how you can help in the language of your greeting."
                 )
             if not await client.enable_deferred_tools_after_greeting(notify_instruction):
                 return

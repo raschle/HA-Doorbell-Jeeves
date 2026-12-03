@@ -145,6 +145,18 @@ DEFAULT_FRAME_MAX_HEIGHT = 480
 DEFAULT_FRAME_QUALITY = 70
 DEFAULT_VALIDATOR_MODEL = "gemini-3.1-flash-lite"
 
+VISITOR_GREETING = (
+    "[SYSTEM] A visitor just rang the doorbell. "
+    "START SPEAKING YOUR GREETING IMMEDIATELY — do NOT call any tools first. "
+    "Do NOT wait for vision or call view_camera before greeting. "
+    "Greet the visitor warmly and ask how you can help in one short sentence. "
+    "Follow the language and dialect instructions in your system prompt. "
+    "End your turn immediately after that sentence. "
+    "Do NOT tell the visitor you are notifying anyone. "
+    "Do NOT think aloud. "
+    "Speak now."
+)
+
 DEFAULT_SYSTEM_PROMPT = """\
 You are Jeeves, a polite, efficient, and security-conscious digital concierge \
 stationed at the front door of a private residence. You can see the visitor via \

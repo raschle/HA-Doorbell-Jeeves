@@ -1526,7 +1526,7 @@ async def _execute_view_camera(
                 f"SUCCESS: {len(processed_frames)} high-resolution snapshot(s) from '{cam_name}' "
                 f"have been injected into the conversation. "
                 f"YOU MUST NOW IMMEDIATELY DESCRIBE WHAT YOU SEE IN THE IMAGE(S). "
-                f"Do NOT just say 'Un instant' or 'Let me check' — DESCRIBE the image NOW. "
+                f"DESCRIBE the image NOW. "
                 f"These images are from '{cam_name}' — DIFFERENT from your live doorbell feed. "
                 f"Carefully examine the ENTIRE image(s). Count ALL vehicles visible (state exact "
                 f"number and color of each). List all visible objects: furniture, plants, people, "
@@ -2392,8 +2392,8 @@ async def _execute_notification(
                 await manager._client.inject_context(
                     "[SYSTEM] CONFIRMED BY HOMEOWNER: A resident has pressed the 'Coming' button "
                     "on their phone. This is a VERIFIED human response — not a guess or assumption. "
-                    "Tell the visitor clearly: 'Le propriétaire m'a confirmé qu'il arrive. "
-                    "Veuillez patienter un instant.' Make it obvious this is confirmed information "
+                    "Tell the visitor that the homeowner confirmed they are coming and ask them "
+                    "to wait a moment. Make it obvious this is confirmed information "
                     "from the homeowner, not your own assumption.",
                     turn_complete=True,
                 )
@@ -2457,9 +2457,7 @@ async def _execute_notification(
             "message": (
                 "DONE. The homeowner has been silently notified — they may respond soon. "
                 "CRITICAL INSTRUCTION: Do NOT tell the visitor about the notification. "
-                "Do NOT say 'je préviens', 'j'ai notifié', 'la personne est informée' or ANYTHING similar. "
-                "Instead, ask the visitor a helpful follow-up question like "
-                "'Puis-je vous aider en attendant?' or simply wait silently for them to speak."
+                "Ask a helpful follow-up question or wait silently for the visitor to speak."
             ),
         }
 

@@ -14,7 +14,7 @@ from google import genai
 from google.genai import types
 
 from .client_base import BaseRealtimeClient
-from .const import AUDIO_INPUT_SAMPLE_RATE
+from .const import AUDIO_INPUT_SAMPLE_RATE, VISITOR_GREETING
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -329,12 +329,7 @@ class GeminiLiveClient(BaseRealtimeClient):
                 # This makes the 1008 recovery seamless for the user.
                 self._model_generating = True
                 await self._session.send_client_content(
-                    turns=[types.Content(role="user", parts=[types.Part(text=(
-                        "[SYSTEM] A visitor is at the door. "
-                        "Speak exactly one short sentence in French ending with a question. "
-                        "End your turn immediately after that sentence. "
-                        "Do NOT call any tools. Do NOT think aloud. Speak now."
-                    ))])],
+                    turns=[types.Content(role="user", parts=[types.Part(text=VISITOR_GREETING)])],
                     turn_complete=True,
                 )
                 self._startup_grace_until = time.time() + 5.0
@@ -370,7 +365,7 @@ class GeminiLiveClient(BaseRealtimeClient):
                         "[SYSTEM] Connection briefly interrupted. You already greeted this visitor — "
                         "your greeting is in the history above. "
                         "ABSOLUTE RULE: Do NOT repeat your greeting, do NOT re-introduce yourself, "
-                        "do NOT say 'Bonjour' or any greeting words. "
+                        "do NOT use any greeting words. "
                         f"{post_reconnect_instruction}"
                     )
                 else:
@@ -909,7 +904,7 @@ class GeminiLiveClient(BaseRealtimeClient):
 
             if self._session and self._connected:
                 # NEW APPROACH: Send tool_response FIRST, then inject image AFTER.
-                # The model will acknowledge the tool response briefly ("Un instant").
+                # The model will acknowledge the tool response briefly.
                 # Then the image arrives as a new user message with turn_complete=True,
                 # forcing the model to generate a dedicated response analyzing the image.
                 # This is more reliable than pre-injection because the model cannot
@@ -963,7 +958,7 @@ class GeminiLiveClient(BaseRealtimeClient):
                             "- Other: furniture, plants, structures\n"
                             "If this is a night/IR image, objects appear as bright "
                             "shapes against dark background. You CAN identify and count them.\n"
-                            "RESPOND NOW with your description. Do NOT say 'un instant' — describe immediately."
+                            "RESPOND NOW with your description. Describe the image immediately."
                         )))
 
                         await self._session.send_client_content(

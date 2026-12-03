@@ -15,6 +15,7 @@ from custom_components.ha_doorbell_jeeves.const import (
     CONF_MEMORY_RETENTION_DAYS,
     CONF_MODEL,
     CONF_PROVIDER,
+    CONF_SYSTEM_PROMPT,
     CONF_VISION_FPS,
     PROVIDER_GEMINI,
 )
@@ -297,6 +298,7 @@ def test_async_start_session_uses_configured_fps_for_startup_log(monkeypatch: An
             CONF_API_KEY: "k",
             CONF_PROVIDER: PROVIDER_GEMINI,
             CONF_MODEL: "gemini-test-model",
+            CONF_SYSTEM_PROMPT: "Speak Swiss German.",
             CONF_AUDIO_MODE: AUDIO_MODE_REOLINK,
             CONF_CAMERA_ENTITY: "camera.entree",
             CONF_VISION_FPS: 2.5,
@@ -315,7 +317,11 @@ def test_async_start_session_uses_configured_fps_for_startup_log(monkeypatch: An
             _tools: list[Any],
             _reference_images: list[Any],
         ) -> Any:
+            assert "Speak Swiss German." in _voice_prompt
+
             async def _connect(*, greeting_text: str) -> None:
+                assert "language and dialect instructions in your system prompt" in greeting_text
+                assert "in french" not in greeting_text.lower()
                 call_order.append(f"connect:{greeting_text}")
 
             return SimpleNamespace(connect=_connect)

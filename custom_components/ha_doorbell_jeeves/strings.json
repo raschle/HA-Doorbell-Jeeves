@@ -50,7 +50,7 @@
       },
       "prompt": {
         "title": "System Prompt",
-        "description": "Define the AI agent's personality and rules. This is the core instruction set that governs how Jeeves behaves, greets visitors, and makes decisions.",
+        "description": "Define the AI agent's personality, rules, and spoken language or dialect. This is the core instruction set that governs how Jeeves behaves, greets visitors, and makes decisions.",
         "data": {
           "system_prompt": "System Prompt",
           "session_timeout": "Session Timeout",
@@ -456,7 +456,7 @@
       },
       "prompt": {
         "title": "System Prompt",
-        "description": "Edit the AI agent's core instructions. This defines personality, rules, and behavior boundaries.",
+        "description": "Edit the AI agent's core instructions. Include the language or dialect Jeeves should speak to visitors, for example, 'Speak Swiss German.'",
         "data": {
           "system_prompt": "System Prompt"
         }
