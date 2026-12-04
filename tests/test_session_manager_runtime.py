@@ -318,6 +318,7 @@ def test_async_start_session_uses_configured_fps_for_startup_log(monkeypatch: An
             _reference_images: list[Any],
         ) -> Any:
             assert "Speak Swiss German." in _voice_prompt
+            assert "dialect for every spoken turn" in _voice_prompt
 
             async def _connect(*, greeting_text: str) -> None:
                 assert "language and dialect instructions in your system prompt" in greeting_text
@@ -528,6 +529,7 @@ def test_microphone_waits_for_speaker_playback_and_echo_tail(monkeypatch: Any) -
         )
         manager._audio_handler = SimpleNamespace(has_pending_audio=False)
         manager._ai_last_output_time = 0.0
+        manager._config = {CONF_PROVIDER: PROVIDER_GEMINI}
         manager._echo_gate_hold_sec = 1.2
         manager._turn_end_time = 0.0
         chunks = iter([(10.0, True), (11.0, True), (11.5, False), (12.3, False)])
@@ -585,3 +587,49 @@ def test_takeover_monitor_uses_shared_camera_client_and_ignores_own_talk() -> No
         assert not monitor.is_active
 
     asyncio.run(_run())
+
+
+def test_adpcm_block_starts_with_its_own_sample_after_nonzero_predictor() -> None:
+    import struct
+
+    from custom_components.ha_doorbell_jeeves.reolink_audio import ReolinkAudioHandler
+
+    audio = ReolinkAudioHandler.__new__(ReolinkAudioHandler)
+    pcm = struct.pack("<5h", 900, 910, 920, 930, 940)
+    block, _, _ = audio._encode_ima_adpcm(pcm, 6, 800, 4)
+    assert len(block) == 6
+    assert struct.unpack_from("<h", block)[0] == 900
+
+
+def test_openai_forwards_mic_after_playback_even_during_silent_turn(monkeypatch: Any) -> None:
+    from unittest.mock import AsyncMock
+
+    async def run() -> None:
+        manager = JeevesSessionManager.__new__(JeevesSessionManager)
+        manager._config = {CONF_PROVIDER: "openai", CONF_AUDIO_MODE: AUDIO_MODE_REOLINK}
+        manager._echo_gate_hold_sec = 1.2
+        manager._ai_last_output_time = 0.0
+        manager._turn_end_time = 10.0
+        manager._active = True
+        manager._audio_handler = SimpleNamespace(has_pending_audio=True)
+        samples = iter([(10.0, True), (10.2, False), (10.5, False)])
+        now = 0.0
+
+        async def next_chunk() -> bytes:
+            nonlocal now
+            now, manager._audio_handler.has_pending_audio = next(samples)
+            return str(now).encode()
+
+        async def stop_after_forward(_data: bytes) -> None:
+            manager._active = False
+
+        send = AsyncMock(side_effect=stop_after_forward)
+        manager._client = SimpleNamespace(
+            model_generating=True, _tool_call_pending=False, send_microphone_audio=send
+        )
+        manager._mic_queue = SimpleNamespace(get=next_chunk)
+        monkeypatch.setattr(sm_module, "time", SimpleNamespace(time=lambda: now))
+        await manager._mic_forward_loop()
+        send.assert_awaited_once_with(b"10.5")
+
+    asyncio.run(run())

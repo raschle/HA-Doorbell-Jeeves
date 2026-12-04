@@ -1579,7 +1579,7 @@ class ReolinkAudioHandler:
         arrives, releases it after a silence gap. This allows the Reolink app
         to connect to the speaker at any time the AI is not actively talking.
         """
-        import struct as struct_mod  # noqa: PLC0415
+        import audioop  # noqa: PLC0415
 
         if not self._talk_baichuan or not self._talk_ability:
             return
@@ -1602,7 +1602,7 @@ class ReolinkAudioHandler:
         # NOTE: We do NOT acquire the talk session here anymore.
         # It will be acquired on-demand when first audio arrives.
 
-        # Pure Python resampler: 24kHz mono s16le → camera sample_rate mono s16le
+        # Streaming resampler: 24kHz mono s16le → camera sample_rate mono s16le
         input_rate = 24000
         _LOGGER.warning(
             "Audio output resampler ready (in-process %dHz → %dHz)", input_rate, sample_rate
@@ -1617,7 +1617,8 @@ class ReolinkAudioHandler:
         import time as time_mod  # noqa: PLC0415
         expected_stream_end = time_mod.monotonic()
         resampled_pcm_buffer = bytearray()
-        resample_leftover = bytearray()
+        rate_state = None
+        partial_sample = b""
 
         # On-demand talk: track when last audio was sent to detect silence
         TALK_RELEASE_DELAY = 1.5  # Release speaker after 1.5s of silence
@@ -1627,7 +1628,6 @@ class ReolinkAudioHandler:
         cooperative_yield_duration = getattr(self, "_cooperative_yield_duration_ms", 200) / 1000.0
         last_audio_sent_time = 0.0
         last_yield_time = 0.0
-        yield_buffered_payloads: list[tuple[int, bytes]] = []  # (channel, payload) buffered during yield
         consecutive_send_failures = 0
         TAKEOVER_FAILURE_THRESHOLD = 3  # After 3 consecutive send failures, assume app takeover
 
@@ -1660,49 +1660,14 @@ class ReolinkAudioHandler:
                     # Reset timing after re-acquisition
                     expected_stream_end = time_mod.monotonic()
                     last_yield_time = time_mod.monotonic()
-                    chunks_sent_before_acquire = chunks_sent
 
-                # Resample in-process: linear interpolation 24kHz → target rate
-                raw_input = resample_leftover + chunk
-                resample_leftover = bytearray()
-
-                n_bytes = len(raw_input)
-                if n_bytes % 2:
-                    resample_leftover = bytearray(raw_input[-1:])
-                    raw_input = raw_input[:-1]
-                    n_bytes -= 1
-
-                n_samples_in = n_bytes // 2
-                if n_samples_in < 2:
-                    resample_leftover = bytearray(raw_input)
-                    continue
-
-                in_samples = struct_mod.unpack(f"<{n_samples_in}h", raw_input)
-
-                ratio = input_rate / sample_rate
-                n_samples_out = int((n_samples_in - 1) / ratio)
-                if n_samples_out < 1:
-                    resample_leftover = bytearray(raw_input)
-                    continue
-
-                out_samples = []
-                for i in range(n_samples_out):
-                    src_pos = i * ratio
-                    idx = int(src_pos)
-                    frac = src_pos - idx
-                    if idx + 1 < n_samples_in:
-                        val = in_samples[idx] + frac * (in_samples[idx + 1] - in_samples[idx])
-                    else:
-                        val = in_samples[idx]
-                    out_samples.append(max(-32768, min(32767, int(val))))
-
-                consumed_input_samples = int(n_samples_out * ratio) + 1
-                if consumed_input_samples < n_samples_in:
-                    leftover_start = consumed_input_samples * 2
-                    resample_leftover = bytearray(raw_input[leftover_start:])
-
-                resampled_bytes = struct_mod.pack(f"<{len(out_samples)}h", *out_samples)
-                resampled_pcm_buffer.extend(resampled_bytes)
+                raw_input = partial_sample + chunk
+                aligned_length = len(raw_input) & ~1
+                partial_sample = raw_input[aligned_length:]
+                converted, rate_state = audioop.ratecv(
+                    raw_input[:aligned_length], 2, 1, input_rate, sample_rate, rate_state
+                )
+                resampled_pcm_buffer.extend(converted)
 
                 while len(resampled_pcm_buffer) >= pcm_bytes_per_block:
                     pcm_block = bytes(resampled_pcm_buffer[:pcm_bytes_per_block])
@@ -1733,7 +1698,6 @@ class ReolinkAudioHandler:
                         consecutive_send_failures = 0
                         if chunks_sent == 1:
                             _LOGGER.warning("✓ First ADPCM payload sent to doorbell speaker!")
-                            expected_stream_end = now + play_duration
                         elif chunks_sent % 50 == 0:
                             _LOGGER.warning("Audio output progress: %d payloads sent", chunks_sent)
                     except (AttributeError, TypeError, ImportError):
@@ -1759,10 +1723,9 @@ class ReolinkAudioHandler:
                             return  # Exit output loop — session will be stopped
                         continue
 
-                    if now > expected_stream_end:
-                        expected_stream_end = now + play_duration
-                    else:
-                        expected_stream_end += play_duration
+                    if now - expected_stream_end >= play_duration:
+                        expected_stream_end = now
+                    expected_stream_end += play_duration
 
                     sleep_time = expected_stream_end - time_mod.monotonic()
                     if sleep_time > 0.001:
@@ -1770,7 +1733,7 @@ class ReolinkAudioHandler:
 
                 # Cooperative yielding: briefly release talk session during speech
                 # to let the Reolink app connect (only if enabled in config).
-                # Audio is buffered during the yield and flushed immediately after.
+                # Audio queued during the yield resumes at normal playback speed.
                 if (
                     cooperative_yield_enabled
                     and self._talk_held
@@ -1779,58 +1742,8 @@ class ReolinkAudioHandler:
                 ):
                     last_yield_time = time_mod.monotonic()
                     await self._release_talk()
-                    # Buffer audio during yield window instead of losing it
-                    yield_buffered_payloads.clear()
-                    yield_start = time_mod.monotonic()
-                    while (time_mod.monotonic() - yield_start) < cooperative_yield_duration:
-                        # Drain any pending PCM and encode during yield
-                        async with self._pcm_lock:
-                            yc = bytes(self._pcm_buffer)
-                            self._pcm_buffer.clear()
-                        if yc:
-                            # Process through resample + encode (reuse existing vars)
-                            raw_input = resample_leftover + yc
-                            resample_leftover = bytearray()
-                            n_bytes = len(raw_input)
-                            if n_bytes % 2:
-                                resample_leftover = bytearray(raw_input[-1:])
-                                raw_input = raw_input[:-1]
-                                n_bytes -= 1
-                            n_samples_in = n_bytes // 2
-                            if n_samples_in >= 2:
-                                in_samples = struct_mod.unpack(f"<{n_samples_in}h", raw_input)
-                                ratio = input_rate / sample_rate
-                                n_samples_out = int((n_samples_in - 1) / ratio)
-                                if n_samples_out >= 1:
-                                    out_samples = []
-                                    for i in range(n_samples_out):
-                                        src_pos = i * ratio
-                                        idx = int(src_pos)
-                                        frac = src_pos - idx
-                                        if idx + 1 < n_samples_in:
-                                            val = in_samples[idx] + frac * (in_samples[idx + 1] - in_samples[idx])
-                                        else:
-                                            val = in_samples[idx]
-                                        out_samples.append(max(-32768, min(32767, int(val))))
-                                    consumed_input_samples = int(n_samples_out * ratio) + 1
-                                    if consumed_input_samples < n_samples_in:
-                                        leftover_start = consumed_input_samples * 2
-                                        resample_leftover = bytearray(raw_input[leftover_start:])
-                                    resampled_bytes = struct_mod.pack(f"<{len(out_samples)}h", *out_samples)
-                                    resampled_pcm_buffer.extend(resampled_bytes)
-                                    while len(resampled_pcm_buffer) >= pcm_bytes_per_block:
-                                        pcm_block = bytes(resampled_pcm_buffer[:pcm_bytes_per_block])
-                                        del resampled_pcm_buffer[:pcm_bytes_per_block]
-                                        adpcm_data, predictor, step_index = self._encode_ima_adpcm(
-                                            pcm_block, block_size, predictor, step_index
-                                        )
-                                        if adpcm_data:
-                                            adpcm_block = adpcm_data[:block_size]
-                                            if len(adpcm_block) >= block_size:
-                                                payload = self._build_bcmedia_payload(adpcm_block, block_size)
-                                                if payload:
-                                                    yield_buffered_payloads.append((channel, payload))
-                        await asyncio.sleep(0.02)
+                    # Producers keep queuing PCM while the speaker is released.
+                    await asyncio.sleep(cooperative_yield_duration)
                     # Try to re-acquire
                     if not await self._acquire_talk():
                         _LOGGER.warning(
@@ -1840,20 +1753,7 @@ class ReolinkAudioHandler:
                         if self._on_takeover:
                             self._hass.async_create_task(self._on_takeover())
                         return  # Exit — let human take over
-                    # Flush buffered payloads immediately after re-acquisition
-                    if yield_buffered_payloads:
-                        for _ch, _pl in yield_buffered_payloads:
-                            try:
-                                await self._send_talk_binary(_ch, _pl)
-                                chunks_sent += 1
-                            except Exception:
-                                break
-                        _LOGGER.info(
-                            "Cooperative yield: flushed %d buffered payloads after re-acquire",
-                            len(yield_buffered_payloads),
-                        )
-                        yield_buffered_payloads.clear()
-                        last_audio_sent_time = time_mod.monotonic()
+                    expected_stream_end = time_mod.monotonic()
 
         except asyncio.CancelledError:
             pass
@@ -1993,10 +1893,9 @@ class ReolinkAudioHandler:
         out = bytearray()
 
         while pos < len(samples):
-            # Use first sample as initial predictor for first block
-            if predictor == 0 and pos == 0:
-                predictor = samples[0]
-                pos = 1
+            # The header represents the first PCM sample of each independent block.
+            predictor = samples[pos]
+            pos += 1
 
             block = bytearray()
             block += struct_mod.pack("<hBB", predictor, step_index, 0)

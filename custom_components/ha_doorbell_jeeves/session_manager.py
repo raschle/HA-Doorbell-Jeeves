@@ -549,6 +549,15 @@ class JeevesSessionManager:
                     "Do NOT offer further help unprompted. Let the visitor initiate.\n"
                 )
 
+            voice_prompt += (
+                "\n\nUse the configured visitor-facing language and dialect for every spoken turn, "
+                "including clarifications, tool updates and goodbyes. Keep its vocabulary, "
+                "grammar and pronunciation even when a transcript or tool result uses a "
+                "different variety. When Swiss German is requested, use natural phrases "
+                "like 'Was meined Si genau?' or 'Ich gib Bscheid' in the requested regional "
+                "dialect and form of address. Usually one short sentence is enough. "
+                "If a word is unclear, ask the visitor to repeat it."
+            )
             if provider == PROVIDER_GEMINI:
                 voice = config.get(CONF_VOICE, DEFAULT_VOICE_GEMINI)
                 _LOGGER.warning(
@@ -570,11 +579,6 @@ class JeevesSessionManager:
                     config,
                 )
 
-            voice_prompt += (
-                "\n\nFollow the system prompt's language and dialect preferences for all speech "
-                "to visitors, including greetings, tool updates, and recovery messages. "
-                "Express examples in your own words in that language."
-            )
             self._security.start_session()
 
             _LOGGER.warning("Connecting to %s API...", provider)
@@ -2506,6 +2510,11 @@ class JeevesSessionManager:
         echo_suppressed = 0
         gate_was_closed = False
         try:
+            gemini = self._config.get(CONF_PROVIDER, PROVIDER_GEMINI) == PROVIDER_GEMINI
+            echo_tail = self._echo_gate_hold_sec
+            if not gemini and self._config.get(CONF_AUDIO_MODE) == AUDIO_MODE_REOLINK:
+                # Pending playback already covers the queued audio on this path.
+                echo_tail = 0.4
             while self._active:
                 if self._mic_queue is None:
                     await asyncio.sleep(0.05)
@@ -2519,7 +2528,7 @@ class JeevesSessionManager:
                 now = time.time()
                 if self._audio_handler and self._audio_handler.has_pending_audio:
                     self._ai_last_output_time = now
-                if self._ai_last_output_time > 0 and (now - self._ai_last_output_time) < self._echo_gate_hold_sec:
+                if self._ai_last_output_time > 0 and (now - self._ai_last_output_time) < echo_tail:
                     echo_suppressed += 1
                     gate_was_closed = True
                     if echo_suppressed == 1:
@@ -2528,7 +2537,7 @@ class JeevesSessionManager:
 
                 # Model generation gate: suppress mic while model is actively generating
                 # (prevents 1008 policy violations from audio input during generation)
-                if self._client and (self._client.model_generating or self._client._tool_call_pending):
+                if gemini and self._client and (self._client.model_generating or self._client._tool_call_pending):
                     echo_suppressed += 1
                     gate_was_closed = True
                     if echo_suppressed == 1:
@@ -2540,7 +2549,7 @@ class JeevesSessionManager:
                 # Turn-end cooldown: after model stops generating, wait before sending audio.
                 # The Gemini server needs time to transition from "speaking" to "listening".
                 # Without this buffer, the first mic chunk after a turn causes 1008.
-                if self._turn_end_time > 0 and (now - self._turn_end_time) < self._turn_end_cooldown_sec:
+                if gemini and self._turn_end_time > 0 and (now - self._turn_end_time) < self._turn_end_cooldown_sec:
                     echo_suppressed += 1
                     gate_was_closed = True
                     continue
@@ -2548,8 +2557,8 @@ class JeevesSessionManager:
                 # Gate just opened — log it
                 if gate_was_closed:
                     _LOGGER.warning(
-                        "Echo gate opened (suppressed %d mic chunks, %.1fs of AI output buffering)",
-                        echo_suppressed, self._echo_gate_hold_sec,
+                        "Echo gate opened (suppressed %d mic chunks, %.1fs echo tail)",
+                        echo_suppressed, echo_tail,
                     )
                     echo_suppressed = 0
                     gate_was_closed = False
